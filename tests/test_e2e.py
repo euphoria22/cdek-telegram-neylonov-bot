@@ -327,13 +327,14 @@ async def test_im_recipient_pays_delivery_with_markup(h: Harness):
     s = await h.click("cod:delivery")
     assert "cdm:10" in h.buttons(s)
     s = await h.text("10%")
-    assert "по тарифу +10%" in j(s)
+    assert "по стоимости СДЭК (доставка + страховка + упаковка) +10%" in j(s)
     await h.click("sv:ok")
     await h.click("snd:skip")
     await h.text("Иванов\n+79990000000")
     s = await h.click("cm:skip")
-    # тариф 350 ₽ +10% = 385 ₽, товары не оплачиваются получателем
-    assert "Взять с получателя:</b> доставка 385 ₽" in j(s) and "маржа на доставке: 35 ₽" in j(s)
+    # СДЭК: доставка 350 + страховка 20 + коробка 50 = 420 ₽; +10% = 462 ₽, товары получатель не оплачивает
+    assert ("Взять с получателя:</b> доставка 462 ₽ (доставка 350 ₽ + страховка 20 ₽ + упаковка 50 ₽ = 420 ₽, +10%)"
+            in j(s)) and "маржа на доставке: 42 ₽" in j(s)
     # наценка сохраняется в шаблоне
     await h.click("sm:tpl")
     await h.click("ts:t:cod")
@@ -343,7 +344,7 @@ async def test_im_recipient_pays_delivery_with_markup(h: Harness):
     assert tpl["cod"] == {"mode": "delivery", "markup": 10.0}
     await h.click("sm:create")
     o = h.fake.orders[-1]
-    assert o["delivery_recipient_cost"] == {"value": 385.0}
+    assert o["delivery_recipient_cost"] == {"value": 462.0}
     assert o["packages"][0]["items"][0]["payment"] == {"value": 0}
 
 

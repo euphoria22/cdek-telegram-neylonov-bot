@@ -98,3 +98,17 @@ def test_service_quantity_one_is_not_flag():
     d = {"order_type": 2, "services": {"CARTON_BOX_M": 1, "SMS": True}}
     assert dr.services_list(d) == [{"code": "CARTON_BOX_M", "parameter": "1"}, {"code": "SMS"}]
     assert dr.services_str(d["services"]) == "Коробка M 33×25×15 × 1, SMS-уведомление получателю"
+
+
+def test_recipient_pays_everything_cdek_charges():
+    d = {"order_type": 1, "cod": {"mode": "all", "markup": 0.0}}
+    calc = {"delivery_sum": 350, "total_sum": 420,
+            "services": [{"code": "INSURANCE", "sum": 20}, {"code": "CARTON_BOX_S", "sum": 50}]}
+    assert dr.recipient_delivery_cost(d, calc) == 420.0            # 0% — ровно то, что берёт СДЭК
+    d["cod"]["markup"] = 20.0
+    assert dr.recipient_delivery_cost(d, calc) == 504.0
+    # без total_sum считаем сами: доставка + все услуги
+    assert dr.recipient_delivery_cost(d, {"delivery_sum": 350, "services": [{"code": "INSURANCE", "sum": 20}]}) == 444.0
+    assert dr.shipping_breakdown(calc) == "доставка 350 ₽ + страховка 20 ₽ + упаковка 50 ₽"
+    d["cod"] = {"mode": "all", "delivery": 300.0}                   # фиксированная сумма — как задана
+    assert dr.recipient_delivery_cost(d, calc) == 300.0

@@ -402,7 +402,7 @@ COD_PAYS_DELIVERY = ("all", "delivery")
 
 def delivery_rule_str(cod: dict) -> str:
     if cod.get("markup") is not None:
-        return f"по тарифу +{cod['markup']:g}%"
+        return f"по стоимости СДЭК (доставка + страховка + упаковка) +{cod['markup']:g}%"
     return fmt_money(cod.get("delivery", 0))
 
 
@@ -418,16 +418,45 @@ def cod_str(cod: dict | None) -> str:
     return " + ".join(parts)
 
 
+def shipping_cost(calc: dict | None) -> float | None:
+    """Всё, что СДЭК возьмёт с отправителя: доставка + страховка + упаковка + прочие доп. услуги."""
+    if not calc:
+        return None
+    if calc.get("total_sum") is not None:
+        return float(calc["total_sum"])
+    if calc.get("delivery_sum") is None:
+        return None
+    return float(calc["delivery_sum"]) + sum(float(s.get("sum") or 0) for s in calc.get("services") or [])
+
+
 def recipient_delivery_cost(d: dict, calc: dict | None) -> float:
-    """Сумма за доставку, которую СДЭК возьмёт с получателя (delivery_recipient_cost)."""
+    """Сумма за доставку, которую СДЭК возьмёт с получателя (delivery_recipient_cost).
+    При наценке в % база — полная стоимость отправки (доставка + страховка + упаковка + услуги)."""
     cod = d.get("cod") or {}
     if d.get("order_type") != 1 or cod.get("mode") not in COD_PAYS_DELIVERY:
         return 0
     if cod.get("markup") is not None:
-        if not calc or calc.get("delivery_sum") is None:
-            raise ValueError("Нет расчёта тарифа — не из чего посчитать наценку")
-        return float(math.ceil(round(calc["delivery_sum"] * (1 + cod["markup"] / 100), 2)))
+        base = shipping_cost(calc)
+        if base is None:
+            raise ValueError("Нет расчёта стоимости — не из чего посчитать наценку")
+        return float(math.ceil(round(base * (1 + cod["markup"] / 100), 2)))
     return float(cod.get("delivery") or 0)
+
+
+def shipping_breakdown(calc: dict) -> str:
+    """«доставка 350 ₽ + страховка 20 ₽ + упаковка 50 ₽»"""
+    parts = [f"доставка {fmt_money(calc.get('delivery_sum'))}"]
+    ins = sum(float(s.get("sum") or 0) for s in calc.get("services") or [] if s.get("code") == "INSURANCE")
+    pack = sum(float(s.get("sum") or 0) for s in calc.get("services") or []
+               if str(s.get("code", "")).startswith(("CARTON_", "SECURE_PACKAGE", "BUBBLE_WRAP", "WASTE_PAPER")))
+    other = (shipping_cost(calc) or 0) - float(calc.get("delivery_sum") or 0) - ins - pack
+    if ins:
+        parts.append(f"страховка {fmt_money(ins)}")
+    if pack:
+        parts.append(f"упаковка {fmt_money(pack)}")
+    if round(other, 2) > 0:
+        parts.append(f"услуги {fmt_money(other)}")
+    return " + ".join(parts)
 
 
 def summary_text(d: dict, calc: dict | None = None, calc_err: str | None = None) -> str:
@@ -482,11 +511,14 @@ def summary_text(d: dict, calc: dict | None = None, calc_err: str | None = None)
             if goods:
                 parts.append(f"товары {fmt_money(goods)}")
             if cod["mode"] in COD_PAYS_DELIVERY:
-                rule = f" (тариф {fmt_money(calc.get('delivery_sum'))} +{cod['markup']:g}%)" if cod.get("markup") is not None else ""
+                rule = (f" ({shipping_breakdown(calc)} = {fmt_money(shipping_cost(calc))}, +{cod['markup']:g}%)"
+                        if cod.get("markup") is not None else "")
                 parts.append(f"доставка {fmt_money(delivery)}{rule}")
             L.append(f"📥 <b>Взять с получателя:</b> {' + '.join(parts)} = <b>{fmt_money(goods + delivery)}</b>")
             if calc and cod["mode"] in COD_PAYS_DELIVERY:
-                L.append(f"📈 Ваша маржа на доставке: {fmt_money(delivery - (calc.get('delivery_sum') or 0))}")
+                margin = delivery - (shipping_cost(calc) or 0)
+                L.append(f"📈 Ваша маржа на доставке: {fmt_money(margin)}"
+                         + (" ⚠️ доставка в минус — вы доплачиваете СДЭК" if margin < 0 else ""))
     return "\n".join(L)
 
 

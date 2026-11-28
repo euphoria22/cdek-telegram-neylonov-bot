@@ -80,6 +80,11 @@ class FakeCdek:
             # 234 нет в tarifflist, но он считается — бот должен его досчитать
             if body.get("tariff_code") not in (136, 137, 139, 234):
                 return httpx.Response(400, json={"errors": [{"code": "v2_tariff", "message": "Тариф недоступен"}]})
+            na = {"SECURE_PACKAGE_A2": "Сейф пакет A2", "CARTON_BOX_L": "Коробка L (12 кг 34x33x26 см)"}
+            for sv in body.get("services") or []:
+                if sv["code"] in na:
+                    return httpx.Response(400, json={"errors": [{"code": "ve_additional_service_unavailable",
+                                                                 "message": f'Доп услуга "{na[sv["code"]]}" недоступна'}]})
             if body["tariff_code"] == 234:
                 return httpx.Response(200, json={"delivery_sum": 400, "total_sum": 400, "period_min": 4, "period_max": 6})
             return httpx.Response(200, json={"delivery_sum": 350, "total_sum": 420, "period_min": 2, "period_max": 3,
@@ -527,3 +532,53 @@ async def test_im_items_prefilled_from_packages_step(h: Harness):
     assert "_things" not in p
     assert [(i["name"], i["cost"], i["weight"], i["amount"]) for i in p["items"]] == [
         ("Пуховик", 8990.0, 1000, 1), ("Футболка", 1490.0, 270, 2)]
+
+
+async def test_packaging_not_priced_by_calculator_still_goes_to_order(h: Harness):
+    """Калькулятор СДЭК не считает упаковку по договору, но в ЛК её добавить можно — бот не должен её выкидывать."""
+    j = h.joined
+    await _to_packages_step(h, "ot:1")
+    await h.pkgs("10 33x30x25", choice="bx:yes")   # коробка L — калькулятор её «не считает»
+    await h.text("Куртка + 5000")
+    await h.click("pk:tf:0")
+    await h.click("pk:fp:0")
+    await h.click("pk:tp:0")
+    await h.click("cod:delivery")
+    s = await h.click("cdm:10")
+    assert "Калькулятор СДЭК не считает: Коробка L 34×33×26 × 1" in j(s)
+    s = await h.click("sv:pg:pack")
+    assert "Коробка L 34×33×26 *: 1" in "".join(str(x) for x in h.session.calls[-1].reply_markup.inline_keyboard)
+    await h.click("sv:+:SECURE_PACKAGE_A2")
+    await h.click("sv:ok")
+    await h.click("snd:skip")
+    await h.text("Иванов\n+79990000000")
+    s = await h.click("cm:skip")
+    assert "Без учёта:</b> Коробка L 34×33×26 × 1, Сейф-пакет А2 × 1" in j(s)
+    assert "Итого" in j(s) and "в сумму с получателя она не вошла" in j(s)
+    await h.click("sm:create")
+    o = h.fake.orders[-1]
+    assert {"code": "CARTON_BOX_L", "parameter": "1"} in o["services"]
+    assert {"code": "SECURE_PACKAGE_A2", "parameter": "1"} in o["services"]
+    assert o["delivery_recipient_cost"] == {"value": 462.0}   # посчитано без неучтённой упаковки
+
+
+async def test_summary_remove_unpriced_services_on_request(h: Harness):
+    j = h.joined
+    await h.db.save_template(UID, "T", {"order_type": 2, "services": {"SECURE_PACKAGE_A2": 1, "SMS": True}})
+    await h.text("📦 Новый заказ")
+    await h.click("tp:use:1")
+    await h.text("Моск")
+    await h.text("Моск")
+    await h.pkgs("1 20x20x10")
+    await h.click("pk:tf:0")
+    await h.click("pk:fp:0")
+    await h.click("pk:tp:0")
+    await h.text("0")
+    await h.text("Петров Пётр\n+79991112233")
+    await h.text("Иванов\n+79990000000")
+    s = await h.click("cm:skip")
+    assert "Без учёта:</b> Сейф-пакет А2" in j(s) and "Итого" in j(s) and "sm:fixsvc" in h.buttons(s)
+    s = await h.click("sm:fixsvc")
+    assert "Убрал: Сейф-пакет А2" in j(s) and "sm:fixsvc" not in h.buttons(s)
+    data = await h.dp.storage.get_data(key=__import__("aiogram").fsm.storage.base.StorageKey(42, UID, UID))
+    assert data["draft"]["services"] == {"SMS": True}

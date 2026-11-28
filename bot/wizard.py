@@ -486,16 +486,19 @@ async def ask_cod_delivery(c: Ctx, mode: str) -> None:
                       [("+20%", "cdm:20"), ("+30%", "cdm:30")], NAV]))
 
 
-def render_services(tmp: dict, order_type: int, page: str) -> tuple[str, InlineKeyboardMarkup]:
+def render_services(tmp: dict, order_type: int, page: str,
+                    unavailable: list | None = None) -> tuple[str, InlineKeyboardMarkup]:
     rows: list[list[tuple[str, str]]] = []
+    na = set(unavailable or [])
     for s in SERVICES:
         if s.group != page or s.only not in (None, order_type):
             continue
+        title = s.title + (" *" if s.code in na else "")
         if s.kind == "flag":
-            rows.append([(("✅ " if s.code in tmp else "▫️ ") + s.title, f"sv:t:{s.code}")])
+            rows.append([(("✅ " if s.code in tmp else "▫️ ") + title, f"sv:t:{s.code}")])
         else:
             n = tmp.get(s.code, 0)
-            rows.append([("➖", f"sv:-:{s.code}"), (f"{s.title}: {n}" if n else s.title, "noop"), ("➕", f"sv:+:{s.code}")])
+            rows.append([("➖", f"sv:-:{s.code}"), (f"{title}: {n}" if n else title, "noop"), ("➕", f"sv:+:{s.code}")])
     if page == "main":
         packs = sum(v for k, v in tmp.items() if isinstance(v, int) and k not in ("GET_UP_FLOOR_BY_HAND",))
         rows.append([(f"📦 Упаковка и коробки ›{f' ({packs})' if packs else ''}", "sv:pg:pack")])
@@ -503,21 +506,66 @@ def render_services(tmp: dict, order_type: int, page: str) -> tuple[str, InlineK
     else:
         rows.append([("‹ К услугам", "sv:pg:main")])
         text = "📦 <b>Упаковка СДЭК</b>\nУкажите количество коробок/материалов (➕/➖)."
+    if na & {x.code for x in SERVICES if x.group == page}:
+        text += ("\n<i>* калькулятор СДЭК не считает эту услугу для вашего договора — в заказ она всё равно уйдёт "
+                 "(как в ЛК), стоимость СДЭК посчитает при оформлении.</i>")
     rows.append([("✅ Готово", "sv:ok"), ("🧹 Сбросить", "sv:clr")])
     rows.append(NAV)
     return text, ikb(rows)
 
 
+async def unavailable_services(c: Ctx, d: dict, codes: list[str]) -> dict[str, str]:
+    """Проверяет в калькуляторе СДЭК каждую услугу отдельно. Возвращает {код: текст ошибки} недоступных.
+    Результат кэшируется на сочетание тарифа, городов и мест."""
+    if not (d.get("tariff") and d.get("from_city") and d.get("to_city") and d.get("packages")):
+        return {}
+    key = f"{d['tariff']['code']}:{d['from_city']['code']}:{d['to_city']['code']}:{len(d['packages'])}"
+    cache = (await c.state.get_data()).get("svc_check") or {}
+    if cache.get("key") != key:
+        cache = {"key": key, "bad": {}, "ok": []}
+    todo = [x for x in codes if x not in cache["bad"] and x not in cache["ok"]]
+    if todo:
+        base = {**d, "services": {}, "declared_value": 0}
+        base.pop("cod", None)
+        sem = asyncio.Semaphore(6)
+
+        async def one(code: str):
+            async with sem:
+                try:
+                    await c.cdek.calc_tariff(dr.build_calc({**base, "services": {code: 1}}))
+                    return code, None
+                except CdekError as ex:
+                    return code, str(ex) if "additional_service" in str(ex) else None
+                except Exception:
+                    return code, None  # сеть — не помечаем недоступной
+
+        for code, err in await asyncio.gather(*(one(x) for x in todo)):
+            if err:
+                cache["bad"][code] = err
+            else:
+                cache["ok"].append(code)
+        await c.state.update_data(svc_check=cache)
+    return {x: cache["bad"][x] for x in codes if x in cache["bad"]}
+
+
 async def ask_services(c: Ctx, d: dict) -> None:
     await c.state.set_state(OrderSG.services)
+    await c.bot.send_chat_action(c.chat_id, "typing")
     tmp = dict(d.get("services") or {})
     rec = d.get("_box_rec") or {}
     for code, n in rec.items():
         tmp[code] = tmp.get(code, 0) + n
-    await c.state.update_data(svc_tmp=tmp, svc_page="main")
-    text, markup = render_services(tmp, d["order_type"], "main")
-    if rec:
-        text += "\n\n📦 Уже добавлены коробки СДЭК: " + dr.services_str(rec) + " (раздел «Упаковка»)."
+    codes = [x.code for x in SERVICES if x.only in (None, d["order_type"])]
+    bad = await unavailable_services(c, d, codes)
+    await c.state.update_data(svc_tmp=tmp, svc_page="main", svc_na=list(bad))
+    text, markup = render_services(tmp, d["order_type"], "main", list(bad))
+    added = {k: v for k, v in rec.items() if k in tmp}
+    if added:
+        text += "\n\n📦 Уже добавлены коробки СДЭК: " + dr.services_str(added) + " (раздел «Упаковка»)."
+    not_priced = {k: v for k, v in tmp.items() if k in bad}
+    if not_priced:
+        text += ("\n\n⚠️ Калькулятор СДЭК не считает: " + dr.services_str(not_priced)
+                 + " — в заказ уйдёт, цену СДЭК посчитает при оформлении.")
     await c.send(text, markup)
 
 
@@ -612,7 +660,7 @@ async def edit_block(c: Ctx, block: str) -> None:
     await advance(c)
 
 
-def summary_kb(d: dict) -> InlineKeyboardMarkup:
+def summary_kb(d: dict, fix_services: bool = False) -> InlineKeyboardMarkup:
     blocks = [b for b, (_, keys) in dr.EDIT_BLOCKS.items() if dr.step_applicable(keys[0], d)]
     edit_rows, row = [], []
     for b in blocks:
@@ -621,27 +669,60 @@ def summary_kb(d: dict) -> InlineKeyboardMarkup:
             edit_rows.append(row)
             row = []
     edit_rows.append(row)
-    return ikb([[("✅ Оформить заказ", "sm:create")], *edit_rows,
+    fix = [[("🧹 Убрать неучтённые услуги из заказа", "sm:fixsvc")]] if fix_services else []
+    return ikb([[("✅ Оформить заказ", "sm:create")], *fix, *edit_rows,
                 [("🔄 Пересчитать", "sm:calc"), ("💾 В шаблон", "sm:tpl")], [("✖️ Отмена", "wz:cancel")]])
+
+
+async def calc_order(c: Ctx, d: dict) -> tuple[dict | None, str | None, dict]:
+    """Расчёт стоимости. Если калькулятор СДЭК не считает какие-то услуги (упаковка по некоторым договорам),
+    считаем без них: в заказ они всё равно уйдут — как в ЛК. Возвращает (calc, ошибка, {неучтённые услуги})."""
+    try:
+        return await c.cdek.calc_tariff(dr.build_calc(d)), None, {}
+    except CdekError as ex:
+        err = str(ex)
+        if "additional_service" not in err:
+            return None, err, {}
+    except Exception as ex:  # сеть/таймаут — сводку всё равно показываем
+        logging.getLogger(__name__).warning("calc failed: %r", ex)
+        return None, f"нет связи со СДЭК ({type(ex).__name__}), нажмите «🔄 Пересчитать»", {}
+    services = d.get("services") or {}
+    bad = await unavailable_services(c, d, list(services))
+    if not bad:
+        return None, err, {}
+    skipped = {k: v for k, v in services.items() if k in bad}
+    try:
+        calc = await c.cdek.calc_tariff(dr.build_calc({**d, "services": {k: v for k, v in services.items()
+                                                                          if k not in bad}}))
+        return calc, None, skipped
+    except CdekError as ex:
+        return None, str(ex), skipped
 
 
 async def show_summary(c: Ctx) -> None:
     d = await c.draft()
-    calc, err = None, None
-    try:
-        calc = await c.cdek.calc_tariff(dr.build_calc(d))
-    except CdekError as ex:
-        err = str(ex)
-    except Exception as ex:  # сеть/таймаут — сводку всё равно показываем
-        logging.getLogger(__name__).warning("calc failed: %r", ex)
-        err = f"нет связи со СДЭК ({type(ex).__name__}), нажмите «🔄 Пересчитать»"
+    calc, err, skipped = await calc_order(c, d)
     await c.state.set_state(OrderSG.summary)
     text = dr.summary_text(d, calc, err)
-    if err and "additional_service_unavailable" in err:
-        text += "\n👉 Эта услуга недоступна по договору или для тарифа — уберите её: «✏️ Услуги/упаковка»."
-    await c.send(text, summary_kb(d))
+    if skipped:
+        text += ("\n\n⚠️ <b>Без учёта:</b> " + dr.services_str(skipped) + " — калькулятор СДЭК их не считает. "
+                 "В заказ они уйдут (как в ЛК), стоимость СДЭК посчитает при оформлении"
+                 + (", и в сумму с получателя она не вошла." if (d.get("cod") or {}).get("markup") is not None else "."))
+    await c.send(text, summary_kb(d, bool(skipped)))
+
+
+async def fix_unavailable_services(c: Ctx) -> None:
+    d = await c.draft()
+    bad = await unavailable_services(c, d, list((d.get("services") or {}).keys()))
+    if bad:
+        d["services"] = {k: v for k, v in d["services"].items() if k not in bad}
+        await c.save(d)
+        await c.send("🧹 Убрал: " + dr.services_str({x: True for x in bad}))
+    else:
+        await c.send("Недоступных услуг среди выбранных не нашлось — проверьте ошибку СДЭК выше.")
+    await show_summary(c)
 
 
 __all__ = ["OrderSG", "Ctx", "make_ctx", "ikb", "NAV", "main_menu", "render_list", "send_list", "render_services",
-           "start_order", "advance", "ask_cod_delivery", "get_rules", "render_packages", "finish_packages", "proceed_packages", "apply_cdek_boxes", "packages_str", "search_city", "point_from_item", "complete", "go_back", "edit_block", "show_summary", "ask_items", "ask_tariff",
+           "start_order", "advance", "ask_cod_delivery", "fix_unavailable_services", "calc_order", "get_rules", "render_packages", "finish_packages", "proceed_packages", "apply_cdek_boxes", "packages_str", "search_city", "point_from_item", "complete", "go_back", "edit_block", "show_summary", "ask_items", "ask_tariff",
            "TARIFFS"]

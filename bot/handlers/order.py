@@ -14,7 +14,7 @@ from ..catalog import TARIFFS
 from ..cdek import CdekClient, CdekError
 from ..config import Config
 from ..db import Database
-from ..wizard import (OrderSG, apply_cdek_boxes, ask_cod_delivery, ask_items, finish_packages, get_rules, packages_str,
+from ..wizard import (OrderSG, apply_cdek_boxes, calc_order, fix_unavailable_services, ask_cod_delivery, ask_items, finish_packages, get_rules, packages_str,
                       proceed_packages, render_packages, point_from_item, search_city, ask_tariff, complete, edit_block, go_back, ikb, main_menu, make_ctx,
                       render_list, render_services, send_list, show_summary)
 
@@ -386,7 +386,7 @@ async def cb_services(cb: CallbackQuery, state: FSMContext, cdek: CdekClient, db
         tmp = {}
     await state.update_data(svc_tmp=tmp, svc_page=page)
     d = await c.draft()
-    text, markup = render_services(tmp, d["order_type"], page)
+    text, markup = render_services(tmp, d["order_type"], page, data.get("svc_na"))
     await cb.answer()
     await cb.message.edit_text(text, reply_markup=markup)
 
@@ -449,6 +449,13 @@ async def cb_edit(cb: CallbackQuery, state: FSMContext, cdek: CdekClient, db: Da
     await edit_block(make_ctx(cb, state, cdek, db, config), block)
 
 
+@router.callback_query(OrderSG.summary, F.data == "sm:fixsvc")
+async def cb_fix_services(cb: CallbackQuery, state: FSMContext, cdek: CdekClient, db: Database, config: Config):
+    await cb.answer("Проверяю услуги в СДЭК…")
+    await cb.message.edit_reply_markup(reply_markup=None)
+    await fix_unavailable_services(make_ctx(cb, state, cdek, db, config))
+
+
 @router.callback_query(OrderSG.summary, F.data == "sm:calc")
 async def cb_recalc(cb: CallbackQuery, state: FSMContext, cdek: CdekClient, db: Database, config: Config):
     await cb.answer("Пересчитываю…")
@@ -467,12 +474,14 @@ async def cb_create(cb: CallbackQuery, state: FSMContext, cdek: CdekClient, db: 
     await cb.message.edit_reply_markup(reply_markup=None)
     wait = await cb.message.answer("⏳ Создаю заказ в СДЭК…")
     try:
-        calc = await cdek.calc_tariff(dr.build_calc(d)) if (d.get("cod") or {}).get("markup") is not None else None
+        calc = (await calc_order(c, d))[0] if (d.get("cod") or {}).get("markup") is not None else None
         res = await cdek.create_order(dr.build_order(d, calc))
         uuid = res["entity"]["uuid"]
         order = await cdek.wait_order(uuid)
     except CdekError as ex:
-        await wait.edit_text(f"❌ СДЭК отклонил заказ:\n{e(str(ex))}\n\nИсправьте данные и попробуйте снова.")
+        hint = ("\n\n👉 Услуга не подключена в договоре для API — уберите её («✏️ Услуги/упаковка») "
+                "или попросите менеджера СДЭК подключить её для интеграции." if "additional_service" in str(ex) else "")
+        await wait.edit_text(f"❌ СДЭК отклонил заказ:\n{e(str(ex))}{hint}\n\nИсправьте данные и попробуйте снова.")
         return await show_summary(c)
     number = (order.get("entity") or {}).get("cdek_number")
     oid = await db.add_order(cb.from_user.id, uuid, str(number) if number else None, dr.order_title(d), d)

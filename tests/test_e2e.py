@@ -28,7 +28,7 @@ class FakeSession(BaseSession):
         name = type(method).__name__
         if name in ("SendMessage", "SendDocument", "EditMessageText", "EditMessageReplyMarkup"):
             return Message.model_validate({
-                "message_id": next(self.ids), "date": 0, "chat": {"id": UID, "type": "private"},
+                "message_id": next(self.ids), "date": 1700000000, "chat": {"id": UID, "type": "private"},
                 "text": getattr(method, "text", None) or "x"}, context={"bot": bot})
         return True
 
@@ -127,7 +127,7 @@ class Harness:
         self.mark = 0
 
     def _base(self):
-        return {"message_id": 1, "date": 0, "chat": {"id": UID, "type": "private"},
+        return {"message_id": 1, "date": 1700000000, "chat": {"id": UID, "type": "private"},
                 "from": {"id": UID, "is_bot": False, "first_name": "U"}}
 
     async def feed(self, **payload):

@@ -6,7 +6,7 @@ from aiogram import BaseMiddleware, Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, ErrorEvent, Update
 
@@ -96,6 +96,34 @@ def build_dispatcher(storage, cdek: CdekClient, db: Database, cfg) -> Dispatcher
     return dp
 
 
+async def wait_for_telegram(bot: Bot, max_delay: int = 300):
+    """Ждём связи с Telegram, а не падаем: после перезагрузки сервера сеть/DNS поднимаются не сразу,
+    а прокси (Cloudflare Worker) бывает временно недоступен."""
+    delay = 5
+    while True:
+        try:
+            return await bot.get_me()
+        except TelegramNetworkError as ex:
+            log.warning("Нет связи с Telegram: %s — повтор через %s с", ex, delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, max_delay)
+
+
+async def set_commands(bot: Bot) -> None:
+    try:
+        await bot.set_my_commands([
+            BotCommand(command="new", description="Новый заказ"),
+            BotCommand(command="templates", description="Шаблоны"),
+            BotCommand(command="orders", description="Мои заказы"),
+            BotCommand(command="track", description="Отследить по номеру"),
+            BotCommand(command="rules", description="Вес и габариты по названию товара"),
+            BotCommand(command="savetpl", description="Сохранить текущие данные как шаблон"),
+            BotCommand(command="cancel", description="Отменить"),
+        ])
+    except Exception as ex:  # меню команд не критично для работы
+        log.warning("Не удалось обновить меню команд: %s", ex)
+
+
 async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     log.info("Запуск бота…")
@@ -118,17 +146,9 @@ async def main() -> None:
 
     dp = build_dispatcher(storage, cdek, db, cfg)
 
-    me = await bot.get_me()
+    me = await wait_for_telegram(bot)
     log.info("Подключились к Telegram как @%s", me.username)
-    await bot.set_my_commands([
-        BotCommand(command="new", description="Новый заказ"),
-        BotCommand(command="templates", description="Шаблоны"),
-        BotCommand(command="orders", description="Мои заказы"),
-        BotCommand(command="track", description="Отследить по номеру"),
-        BotCommand(command="rules", description="Вес и габариты по названию товара"),
-        BotCommand(command="savetpl", description="Сохранить текущие данные как шаблон"),
-        BotCommand(command="cancel", description="Отменить"),
-    ])
+    await set_commands(bot)
     log.info("Бот работает, жду сообщений")
     try:
         await dp.start_polling(bot)

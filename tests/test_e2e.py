@@ -40,7 +40,7 @@ class FakeSession(BaseSession):
 
 
 POINTS = [
-    {"code": "MSK100", "name": "На Тверской", "type": "PVZ", "work_time": "Пн-Вс 10-21",
+    {"code": "MSK100", "name": "На Тверской", "type": "PVZ", "work_time": "Пн-Вс 10-21", "allowed_cod": False,
      "location": {"address": "ул. Тверская, 7", "latitude": 55.757, "longitude": 37.613}},
     {"code": "MSK200", "name": "На Арбате", "type": "PVZ", "work_time": "Пн-Вс 9-20",
      "location": {"address": "ул. Арбат, 10", "latitude": 55.75, "longitude": 37.59}},
@@ -66,7 +66,10 @@ class FakeCdek:
             return httpx.Response(200, json=[{"code": 137, "full_name": "Санкт-Петербург, Россия"},
                                              {"code": 999, "full_name": "Санкт-Пётр, Где-то"}])
         if p.endswith("/deliverypoints"):
-            return httpx.Response(200, json=POINTS)
+            pts = POINTS
+            if req.url.params.get("allowed_cod") == "true":
+                pts = [x for x in POINTS if x.get("allowed_cod") is not False]
+            return httpx.Response(200, json=pts)
         if p.endswith("/calculator/tarifflist"):
             return httpx.Response(200, json={"tariff_codes": [
                 {"tariff_code": 139, "tariff_name": "Посылка дверь-дверь", "delivery_mode": 1, "delivery_sum": 900,
@@ -89,6 +92,10 @@ class FakeCdek:
                 return httpx.Response(200, json={"delivery_sum": 400, "total_sum": 400, "period_min": 4, "period_max": 6})
             return httpx.Response(200, json={"delivery_sum": 350, "total_sum": 420, "period_min": 2, "period_max": 3,
                                              "services": [{"code": "INSURANCE", "sum": 20}, {"code": "CARTON_BOX_S", "sum": 50}]})
+        if p.endswith("/orders") and m == "POST" and "/print/" not in p and body.get("comment") == "REJECT_PICKUP":
+            return httpx.Response(400, json={"requests": [{"state": "INVALID", "errors": [{
+                "code": "appropriate_pickup_point_not_found",
+                "message": 'The pick-up point "SPB5" doesn\'t meet the requirements and no other suitable pick-up point found.'}]}]})
         if p.endswith("/orders") and m == "POST" and "/print/" not in p:
             self.orders.append(body)
             return httpx.Response(202, json={"entity": {"uuid": f"uuid-{len(self.orders)}"},
@@ -542,7 +549,7 @@ async def test_packaging_not_priced_by_calculator_still_goes_to_order(h: Harness
     await h.text("Куртка + 5000")
     await h.click("pk:tf:0")
     await h.click("pk:fp:0")
-    await h.click("pk:tp:0")
+    await h.click("pk:tp:1")                       # MSK200 — принимает наложку
     await h.click("cod:delivery")
     s = await h.click("cdm:10")
     assert "Калькулятор СДЭК не считает: Коробка L 34×33×26 × 1" in j(s)
@@ -582,3 +589,37 @@ async def test_summary_remove_unpriced_services_on_request(h: Harness):
     assert "Убрал: Сейф-пакет А2" in j(s) and "sm:fixsvc" not in h.buttons(s)
     data = await h.dp.storage.get_data(key=__import__("aiogram").fsm.storage.base.StorageKey(42, UID, UID))
     assert data["draft"]["services"] == {"SMS": True}
+
+
+async def test_pickup_point_without_cod_is_replaced(h: Harness):
+    j = h.joined
+    await _to_packages_step(h, "ot:1")
+    await h.pkgs("1 20x20x10")
+    await h.text("Ремень + 15000")
+    await h.click("pk:tf:0")
+    await h.click("pk:fp:1")
+    s = await h.click("pk:tp:0")                   # MSK100 — без наложки
+    assert "Страховка" not in j(s)
+    await h.click("cod:delivery")
+    s = await h.click("cdm:10")
+    assert "<code>MSK100</code> не принимает наложенный платёж" in j(s)
+    assert "MSK100" not in j(s).split("не принимает")[1] and "MSK200" in j(s)   # список уже отфильтрован
+    s = await h.click("pk:tp:0")
+    data = await h.dp.storage.get_data(key=__import__("aiogram").fsm.storage.base.StorageKey(42, UID, UID))
+    assert data["draft"]["to_point"]["code"] == "MSK200"
+
+
+async def test_pickup_point_rejected_hint(h: Harness):
+    j = h.joined
+    s = await h.text(REQUEST_PVZ)                  # адрес получателя = ПВЗ SPB5
+    await h.click("ot:2")
+    await h.text("Моск")
+    await h.pkgs("1 20x20x10")
+    await h.click("pk:tf:0")
+    await h.click("pk:fp:0")
+    await h.text("0")
+    await h.click("sv:ok")
+    await h.text("Петров Пётр\n+79991112233")
+    await h.text("REJECT_PICKUP")               # метка для мока: СДЭК отклонит пункт выдачи
+    s = await h.click("sm:create")
+    assert "appropriate_pickup_point_not_found" in j(s) and "пункт выдачи получателю" in j(s)

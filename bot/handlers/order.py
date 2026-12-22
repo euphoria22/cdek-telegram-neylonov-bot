@@ -479,8 +479,15 @@ async def cb_create(cb: CallbackQuery, state: FSMContext, cdek: CdekClient, db: 
         uuid = res["entity"]["uuid"]
         order = await cdek.wait_order(uuid)
     except CdekError as ex:
-        hint = ("\n\n👉 Услуга не подключена в договоре для API — уберите её («✏️ Услуги/упаковка») "
-                "или попросите менеджера СДЭК подключить её для интеграции." if "additional_service" in str(ex) else "")
+        hint = ""
+        if "additional_service" in str(ex):
+            hint = ("\n\n👉 Услуга не подключена в договоре для API — уберите её («✏️ Услуги/упаковка») "
+                    "или попросите менеджера СДЭК подключить её для интеграции.")
+        elif "pickup_point" in str(ex) or "pick-up point" in str(ex):
+            hint = ("\n\n👉 Не подходит <b>пункт выдачи получателю</b> (не пункт отправки). Частые причины: "
+                    "пункт не принимает наложенный платёж, не работает с выбранным тарифом или не берёт "
+                    "такие габариты/вес. Выберите другой пункт («✏️ ПВЗ/адрес получ.») или другой тариф "
+                    "(«✏️ Тариф»), либо уберите оплату получателем («✏️ Оплата получат.»).")
         await wait.edit_text(f"❌ СДЭК отклонил заказ:\n{e(str(ex))}{hint}\n\nИсправьте данные и попробуйте снова.")
         return await show_summary(c)
     number = (order.get("entity") or {}).get("cdek_number")

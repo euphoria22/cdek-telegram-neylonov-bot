@@ -334,13 +334,18 @@ async def calc_missing_tariffs(c: Ctx, d: dict, known: set) -> list[dict]:
 def point_from_item(it: dict, city: dict) -> dict:
     kind = "postamat" if it.get("type") == "POSTAMAT" else "pvz"
     return {"kind": kind, "code": it["code"], "address": it["address"], "work_time": it.get("work_time", ""),
-            "city_code": city["code"], "city": city}
+            "allowed_cod": it.get("allowed_cod"), "city_code": city["code"], "city": city}
+
+
+def recipient_pays(d: dict) -> bool:
+    return d.get("order_type") == 1 and (d.get("cod") or {}).get("mode", "none") != "none"
 
 
 async def match_hint_point(c: Ctx, d: dict) -> dict | None:
     """Адрес из запроса совпадает с ПВЗ/постаматом СДЭК? Тогда это доставка до пункта."""
     try:
-        points = await c.cdek.delivery_points(d["to_city"]["code"], "ALL", handout=True)
+        points = await c.cdek.delivery_points(d["to_city"]["code"], "ALL", handout=True,
+                                              allowed_cod=recipient_pays(d))
     except CdekError:
         return None
     exact, _ = dr.match_points([point_item(p) for p in points], d["_to_address"])
@@ -406,8 +411,11 @@ def point_item(p: dict) -> dict:
         detail += f" (м. {e(metro)})"
     if p.get("work_time"):
         detail += f"\n🕒 {e(p['work_time'])}"
+    if p.get("allowed_cod") is False:
+        detail += " · ❌ без наложки"
     return {
         "code": p["code"], "label": f"{p['code']} {addr}", "detail": detail, "address": addr,
+        "allowed_cod": p.get("allowed_cod"),
         "work_time": p.get("work_time") or "", "type": p.get("type"),
         "lat": loc.get("latitude"), "lon": loc.get("longitude"),
         "search": " ".join(str(x) for x in (p["code"], p.get("name"), addr, metro, loc.get("address_full"))).lower(),
@@ -435,8 +443,10 @@ async def ask_point(c: Ctx, d: dict, side: str) -> None:
                      "<i>улица, дом, квартира/офис</i>", ikb([NAV]))
         return
     max_kg = math.ceil(max(p["weight"] for p in d["packages"]) / 1000) if d.get("packages") else None
+    cod_only = side == "to" and recipient_pays(d)
     points = await c.cdek.delivery_points(
-        city["code"], POINT_TYPE[kind], reception=side == "from", handout=side == "to", weight_max=max_kg)
+        city["code"], POINT_TYPE[kind], reception=side == "from", handout=side == "to", weight_max=max_kg,
+        allowed_cod=cod_only)
     items = [point_item(p) for p in points]
     await c.state.update_data(**{f"pvz_{side}": items})
     what = "ПВЗ" if kind == "pvz" else "постамат"
@@ -629,6 +639,12 @@ async def complete(c: Ctx, key: str, value) -> None:
     d[key] = value
     if key == "services":
         d.pop("_box_rec", None)
+    tp = d.get("to_point") or {}
+    if key in ("cod", "to_point") and recipient_pays(d) and tp.get("kind") != "door" and tp.get("allowed_cod") is False:
+        # СДЭК отклонит заказ: пункт выдачи не принимает наложенный платёж
+        d.pop("to_point")
+        await c.send(f"⚠️ Пункт <code>{e(tp['code'])}</code> не принимает наложенный платёж, а получатель "
+                     "будет платить при получении. Выберите другой пункт — покажу только подходящие.")
     hist = [k for k in data.get("hist", []) if k != key] + [key]
     # служебные списки больше не нужны — не держим их в хранилище
     cleanup = {k: None for k in data if k.startswith(("L_", "T_", "pvz_")) or k in ("pkg_tmp", "svc_tmp")}

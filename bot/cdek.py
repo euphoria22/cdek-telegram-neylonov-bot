@@ -86,8 +86,11 @@ class CdekClient:
         return out
 
     async def delivery_points(self, city_code: int, type_: str, *, reception: bool = False,
-                              handout: bool = False, weight_max: int | None = None) -> list[dict]:
+                              handout: bool = False, weight_max: int | None = None,
+                              allowed_cod: bool = False) -> list[dict]:
         params: dict[str, Any] = {"city_code": city_code, "type": type_}
+        if allowed_cod:
+            params["allowed_cod"] = "true"  # только пункты, где принимают наложенный платёж
         if reception:
             params["is_reception"] = "true"
         if handout:

@@ -117,6 +117,7 @@ async def set_commands(bot: Bot) -> None:
             BotCommand(command="orders", description="Мои заказы"),
             BotCommand(command="track", description="Отследить по номеру"),
             BotCommand(command="rules", description="Вес и габариты по названию товара"),
+            BotCommand(command="prices", description="Прайс на упаковку СДЭК"),
             BotCommand(command="savetpl", description="Сохранить текущие данные как шаблон"),
             BotCommand(command="cancel", description="Отменить"),
         ])

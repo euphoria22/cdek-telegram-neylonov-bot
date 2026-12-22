@@ -12,7 +12,7 @@ from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
                            ReplyKeyboardMarkup)
 
 from . import draft as dr
-from . import packing
+from . import packing, prices
 from .catalog import DELIVERY_MODES, POINT_TYPE, SERVICES, SIDE_EMOJI, TARIFFS
 from .cdek import CdekClient, CdekError
 from .config import Config
@@ -181,6 +181,14 @@ async def ask_city(c: Ctx, side: str) -> None:
         return
     what = "отправления" if side == "from" else "получения"
     await c.send(f"🏙 Введите <b>город {what}</b> (можно начало названия):", ikb([NAV]))
+
+
+async def get_prices(c: Ctx) -> dict[str, float]:
+    txt = await c.db.get_setting(c.tpl_owner, "pack_prices")
+    try:
+        return prices.parse_prices(txt or "")
+    except ValueError:
+        return {}
 
 
 async def get_rules(c: Ctx) -> "packing.Rules":
@@ -497,13 +505,15 @@ async def ask_cod_delivery(c: Ctx, mode: str) -> None:
 
 
 def render_services(tmp: dict, order_type: int, page: str,
-                    unavailable: list | None = None) -> tuple[str, InlineKeyboardMarkup]:
+                    unavailable: list | None = None, price_list: dict | None = None) -> tuple[str, InlineKeyboardMarkup]:
     rows: list[list[tuple[str, str]]] = []
     na = set(unavailable or [])
     for s in SERVICES:
         if s.group != page or s.only not in (None, order_type):
             continue
         title = s.title + (" *" if s.code in na else "")
+        if (price_list or {}).get(s.code) is not None:
+            title += f" — {dr.fmt_money(price_list[s.code])}"
         if s.kind == "flag":
             rows.append([(("✅ " if s.code in tmp else "▫️ ") + title, f"sv:t:{s.code}")])
         else:
@@ -568,7 +578,9 @@ async def ask_services(c: Ctx, d: dict) -> None:
     codes = [x.code for x in SERVICES if x.only in (None, d["order_type"])]
     bad = await unavailable_services(c, d, codes)
     await c.state.update_data(svc_tmp=tmp, svc_page="main", svc_na=list(bad))
-    text, markup = render_services(tmp, d["order_type"], "main", list(bad))
+    pl = await get_prices(c)
+    await c.state.update_data(svc_prices=pl)
+    text, markup = render_services(tmp, d["order_type"], "main", list(bad), pl)
     added = {k: v for k, v in rec.items() if k in tmp}
     if added:
         text += "\n\n📦 Уже добавлены коробки СДЭК: " + dr.services_str(added) + " (раздел «Упаковка»)."
@@ -710,9 +722,22 @@ async def calc_order(c: Ctx, d: dict) -> tuple[dict | None, str | None, dict]:
     try:
         calc = await c.cdek.calc_tariff(dr.build_calc({**d, "services": {k: v for k, v in services.items()
                                                                           if k not in bad}}))
-        return calc, None, skipped
     except CdekError as ex:
         return None, str(ex), skipped
+    # что калькулятор не посчитал — берём из своего прайса (/prices), если цена задана
+    pl = await get_prices(c)
+    calc = dict(calc)
+    total = dr.shipping_cost(calc) or 0.0          # до добавления своих цен
+    calc["services"] = list(calc.get("services") or [])
+    for code, qty in list(skipped.items()):
+        if pl.get(code) is None:
+            continue
+        amount = round(pl[code] * (1 if qty is True or qty is None else qty), 2)
+        calc["services"].append({"code": code, "sum": amount, "manual": True})
+        total += amount
+        skipped.pop(code)
+    calc["total_sum"] = round(total, 2)
+    return calc, None, skipped
 
 
 async def show_summary(c: Ctx) -> None:
@@ -740,5 +765,5 @@ async def fix_unavailable_services(c: Ctx) -> None:
 
 
 __all__ = ["OrderSG", "Ctx", "make_ctx", "ikb", "NAV", "main_menu", "render_list", "send_list", "render_services",
-           "start_order", "advance", "ask_cod_delivery", "fix_unavailable_services", "calc_order", "get_rules", "render_packages", "finish_packages", "proceed_packages", "apply_cdek_boxes", "packages_str", "search_city", "point_from_item", "complete", "go_back", "edit_block", "show_summary", "ask_items", "ask_tariff",
+           "start_order", "advance", "get_prices", "ask_cod_delivery", "fix_unavailable_services", "calc_order", "get_rules", "render_packages", "finish_packages", "proceed_packages", "apply_cdek_boxes", "packages_str", "search_city", "point_from_item", "complete", "go_back", "edit_block", "show_summary", "ask_items", "ask_tariff",
            "TARIFFS"]

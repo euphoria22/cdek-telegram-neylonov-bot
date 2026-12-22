@@ -623,3 +623,34 @@ async def test_pickup_point_rejected_hint(h: Harness):
     await h.text("REJECT_PICKUP")               # метка для мока: СДЭК отклонит пункт выдачи
     s = await h.click("sm:create")
     assert "appropriate_pickup_point_not_found" in j(s) and "пункт выдачи получателю" in j(s)
+
+
+async def test_manual_prices_cover_unpriced_packaging(h: Harness):
+    j = h.joined
+    s = await h.text("/prices")
+    assert "заполнено: 0" in j(s)
+    await h.click("pr:edit")
+    s = await h.text("Коробка L 34×33×26 = 150\nСейф-пакет А2 = 40")
+    assert "Цен в прайсе: 2" in j(s)
+    await _to_packages_step(h, "ot:1")
+    await h.pkgs("10 33x30x25", choice="bx:yes")   # коробка L — калькулятор её не считает
+    await h.text("Куртка + 5000")
+    await h.click("pk:tf:0")
+    await h.click("pk:fp:0")
+    await h.click("pk:tp:1")
+    await h.click("cod:delivery")
+    await h.click("cdm:10")
+    s = await h.click("sv:pg:pack")
+    assert "Коробка L 34×33×26 * — 150 ₽: 1" in "".join(str(x) for x in h.session.calls[-1].reply_markup.inline_keyboard)
+    await h.click("sv:+:SECURE_PACKAGE_A2")
+    await h.click("sv:ok")
+    await h.click("snd:skip")
+    await h.text("Иванов\n+79990000000")
+    s = await h.click("cm:skip")
+    # СДЭК: 420 ₽ + свой прайс: коробка L 150 + сейф-пакет 40 = 610 ₽; +10% = 671 ₽
+    assert "Коробка L 34×33×26: 150 ₽ <i>(ваш прайс)</i>" in j(s) and "Итого:</b> 610 ₽" in j(s)
+    assert "Без учёта" not in j(s) and "доставка 671 ₽" in j(s)
+    await h.click("sm:create")
+    o = h.fake.orders[-1]
+    assert o["delivery_recipient_cost"] == {"value": 671.0}
+    assert {"code": "CARTON_BOX_L", "parameter": "1"} in o["services"]

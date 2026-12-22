@@ -42,3 +42,12 @@ def test_pack_stack_like_site():
 def test_recommend_box(pkg, code):
     b = pk.recommend_box(pkg)
     assert (b.code if b else None) == code
+
+
+def test_prices_roundtrip():
+    from bot import prices
+    pl = prices.parse_prices("Коробка M 33×25×15 = 75\nСейф-пакет А2 = 40 ₽\nКоробка XS 17×12×9 = \nCARTON_BOX_L = 150,5")
+    assert pl == {"CARTON_BOX_M": 75.0, "SECURE_PACKAGE_A2": 40.0, "CARTON_BOX_L": 150.5}
+    assert prices.parse_prices(prices.prices_to_text(pl)) == pl
+    with pytest.raises(ValueError):
+        prices.parse_prices("Коробка-невидимка = 10")

@@ -492,7 +492,8 @@ def summary_text(d: dict, calc: dict | None = None, calc_err: str | None = None)
         for s in calc.get("services") or []:
             title = SERVICES_BY_CODE[s["code"]].title if s.get("code") in SERVICES_BY_CODE else (
                 "Страховка" if s.get("code") == "INSURANCE" else s.get("code"))
-            L.append(f"   + {e(str(title))}: {fmt_money(s.get('sum'))}")
+            L.append(f"   + {e(str(title))}: {fmt_money(s.get('sum'))}"
+                     + (" <i>(ваш прайс)</i>" if s.get("manual") else ""))
         L.append(f"💳 <b>Итого:</b> {fmt_money(calc.get('total_sum'))}")
         pmin, pmax = calc.get("period_min"), calc.get("period_max")
         if pmin is not None:

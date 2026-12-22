@@ -386,7 +386,7 @@ async def cb_services(cb: CallbackQuery, state: FSMContext, cdek: CdekClient, db
         tmp = {}
     await state.update_data(svc_tmp=tmp, svc_page=page)
     d = await c.draft()
-    text, markup = render_services(tmp, d["order_type"], page, data.get("svc_na"))
+    text, markup = render_services(tmp, d["order_type"], page, data.get("svc_na"), data.get("svc_prices"))
     await cb.answer()
     await cb.message.edit_text(text, reply_markup=markup)
 
